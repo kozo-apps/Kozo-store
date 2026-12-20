@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Kozo Store</string>
+    <string name="notification_channel_updates_name">App Updates</string>
+    <string name="notification_channel_updates_desc">Notifies when tracked GitHub repositories publish a newer APK release.</string>
+</resources>
