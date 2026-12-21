@@ -35,6 +35,24 @@ class ApkDownloader(
         activeCall = null
     }
 
+    fun cleanupStaleApks(maxAgeMs: Long = DEFAULT_STALE_AGE_MS) {
+        val dir = File(context.cacheDir, "apks")
+        if (!dir.exists() || !dir.isDirectory) return
+        val cutoff = System.currentTimeMillis() - maxAgeMs
+        dir.listFiles()?.forEach { file ->
+            if (!file.isFile) return@forEach
+            val isPart = file.name.endsWith(".part", ignoreCase = true)
+            val isExpired = file.lastModified() < cutoff
+            if (isPart || isExpired) {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
+    companion object {
+        const val DEFAULT_STALE_AGE_MS: Long = 6L * 60L * 60L * 1000L
+    }
+
     suspend fun downloadApk(
         url: String,
         assetName: String,

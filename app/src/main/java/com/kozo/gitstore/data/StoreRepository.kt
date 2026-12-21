@@ -9,10 +9,10 @@ import com.kozo.gitstore.data.local.prefs.UserSettings
 import com.kozo.gitstore.data.remote.ApiResult
 import com.kozo.gitstore.data.remote.GitHubApiClient
 import com.kozo.gitstore.data.remote.RateLimitInfo
-import com.kozo.gitstore.data.remote.model.GitHubReleaseDto
 import com.kozo.gitstore.data.remote.model.GitHubUserDto
 import com.kozo.gitstore.domain.ApkArchiveInfo
 import com.kozo.gitstore.domain.ApkAssetSelector
+import com.kozo.gitstore.domain.ApkReleaseFilter
 import com.kozo.gitstore.domain.InstallStatus
 import com.kozo.gitstore.domain.InstalledPackageInfo
 import com.kozo.gitstore.domain.StoreApp
@@ -102,6 +102,38 @@ class StoreRepository(
         preferences.setBackgroundCheck(enabled, intervalHours)
     }
 
+    suspend fun setCleanReinstallOnUpdate(enabled: Boolean) {
+        preferences.setCleanReinstallOnUpdate(enabled)
+    }
+
+    suspend fun setSkipCleanReinstallConfirm(skip: Boolean) {
+        preferences.setSkipCleanReinstallConfirm(skip)
+    }
+
+    /**
+     * Links the repository to the downloaded APK's package name without falsely
+     * claiming the new release tag/version is already installed.
+     */
+    suspend fun linkDownloadedPackage(
+        repoFullName: String,
+        packageName: String
+    ) {
+        val existing = dao.getInstalledMapping(repoFullName)
+        val samePackage = existing?.packageName == packageName
+        dao.upsertInstalledMapping(
+            InstalledMappingEntity(
+                repoFullName = repoFullName,
+                packageName = packageName,
+                installedVersionCode = if (samePackage) existing.installedVersionCode else null,
+                installedVersionName = if (samePackage) existing.installedVersionName else null,
+                installedTag = if (samePackage) existing.installedTag else null,
+                linkedManually = false,
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
+        refreshInstalledPackageStates()
+    }
+
     suspend fun recordDownloadedApkMapping(
         repoFullName: String,
         releaseTag: String,
@@ -181,11 +213,10 @@ class StoreRepository(
                             is ApiResult.Success -> {
                                 if (!relResult.fromCache304) allCached304.set(false)
                                 relResult.rateLimit?.let { latestRateLimit.set(it) }
-                                val latestApkRelease = findLatestApkRelease(relResult.data)
+                                val latestApkRelease = ApkReleaseFilter.latestApkRelease(relResult.data)
                                     ?: return@withPermit null
 
-                                val apkAssets = latestApkRelease.assets
-                                    .filter { it.name.endsWith(".apk", ignoreCase = true) }
+                                val apkAssets = ApkReleaseFilter.apkAssets(latestApkRelease)
                                     .map { asset ->
                                         StoredApkAsset(
                                             id = asset.id,
@@ -269,15 +300,6 @@ class StoreRepository(
             rateLimit = latestRateLimit.get(),
             allCached304 = allCached304.get()
         )
-    }
-
-    private fun findLatestApkRelease(releases: List<GitHubReleaseDto>): GitHubReleaseDto? {
-        return releases
-            .asSequence()
-            .filter { !it.draft }
-            .firstOrNull { release ->
-                release.assets.any { it.name.endsWith(".apk", ignoreCase = true) }
-            }
     }
 
     private fun toStoreApp(

@@ -1,6 +1,8 @@
 package com.kozo.gitstore.ui
 
 import android.app.Application
+import android.net.Uri
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.kozo.gitstore.KozoStoreApplication
@@ -8,13 +10,22 @@ import com.kozo.gitstore.data.local.model.StoredApkAsset
 import com.kozo.gitstore.data.local.prefs.UserSettings
 import com.kozo.gitstore.data.remote.ApiResult
 import com.kozo.gitstore.data.remote.RateLimitInfo
+import com.kozo.gitstore.domain.ApkArchiveInfo
 import com.kozo.gitstore.domain.DownloadState
-import com.kozo.gitstore.domain.InstallStatus
+import com.kozo.gitstore.domain.InstallEffect
+import com.kozo.gitstore.domain.InstallFlowEvent
+import com.kozo.gitstore.domain.InstallFlowMachine
+import com.kozo.gitstore.domain.InstallFlowState
+import com.kozo.gitstore.domain.InstallJob
 import com.kozo.gitstore.domain.InstalledPackageInfo
+import com.kozo.gitstore.domain.InstallerStatus
 import com.kozo.gitstore.domain.StoreApp
 import com.kozo.gitstore.domain.SyncOutcome
 import com.kozo.gitstore.system.ApkInstaller
 import com.kozo.gitstore.system.DownloadResult
+import com.kozo.gitstore.system.InstallEventBus
+import com.kozo.gitstore.system.InstallerOperation
+import com.kozo.gitstore.system.PublicDownloadsExporter
 import com.kozo.gitstore.worker.UpdateWorkScheduler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,6 +42,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 enum class AppFilter(val label: String) {
     ALL("All"),
@@ -49,16 +61,18 @@ data class StoreUiState(
     val rateLimitInfo: RateLimitInfo? = null,
     val lastSyncFrom304: Boolean = false,
     val downloadState: DownloadState = DownloadState.Idle,
+    val installFlow: InstallFlowState = InstallFlowState.Idle,
     val snackbarMessage: String? = null,
+    val infoDialogMessage: String? = null,
     val searchQuery: String = "",
     val activeFilter: AppFilter = AppFilter.ALL,
     val selectedAppForDetail: StoreApp? = null,
     val apkPickerApp: StoreApp? = null,
+    val apkPickerCleanReinstall: Boolean = false,
     val linkPackageApp: StoreApp? = null,
     val installedPackagesForPicker: List<InstalledPackageInfo> = emptyList(),
     val isLoadingPackages: Boolean = false,
-    val showUnknownSourcesDialog: Boolean = false,
-    val pendingInstallApkPath: String? = null
+    val showUnknownSourcesDialog: Boolean = false
 )
 
 class StoreViewModel(application: Application) : AndroidViewModel(application) {
@@ -66,6 +80,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = container.repository
     private val packageInspector = container.packageInspector
     private val apkDownloader = container.apkDownloader
+    private val sessionInstaller = container.sessionInstaller
 
     val settings: StateFlow<UserSettings?> = repository.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -76,6 +91,10 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(StoreUiState())
     val uiState: StateFlow<StoreUiState> = _uiState.asStateFlow()
 
+    private val opIdCounter = AtomicLong(1L)
+    @Volatile
+    private var activeOpId: Long = -1L
+    private var pendingInstallJob: InstallJob? = null
     private var activeDownloadJob: Job? = null
     private var initialSyncTriggered = false
 
@@ -93,22 +112,34 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        viewModelScope.launch {
+            InstallEventBus.events.collect { callback ->
+                if (callback.opId != activeOpId) return@collect
+                when (callback.operation) {
+                    InstallerOperation.INSTALL -> dispatch(
+                        InstallFlowEvent.InstallResult(
+                            status = callback.status,
+                            message = callback.message
+                        )
+                    )
+                    InstallerOperation.UNINSTALL -> dispatch(
+                        InstallFlowEvent.UninstallResult(
+                            status = callback.status,
+                            message = callback.message
+                        )
+                    )
+                }
+            }
+        }
     }
 
     fun onAppResumed() {
         repository.refreshInstalledPackageStates()
-        val pendingPath = _uiState.value.pendingInstallApkPath
-        if (pendingPath != null && packageInspector.canRequestPackageInstalls()) {
-            val file = File(pendingPath)
-            _uiState.update {
-                it.copy(
-                    pendingInstallApkPath = null,
-                    showUnknownSourcesDialog = false
-                )
-            }
-            if (file.exists()) {
-                launchInstaller(file)
-            }
+        val job = pendingInstallJob
+        if (job != null && packageInspector.canRequestPackageInstalls()) {
+            pendingInstallJob = null
+            _uiState.update { it.copy(showUnknownSourcesDialog = false) }
+            executeStartInstall(job)
         }
     }
 
@@ -253,27 +284,43 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(selectedAppForDetail = null) }
     }
 
-    fun requestInstallOrUpdate(app: StoreApp) {
-        if (_uiState.value.downloadState is DownloadState.Downloading) {
-            _uiState.update { it.copy(snackbarMessage = "Another APK download is already in progress.") }
+    fun requestInstallOrUpdate(app: StoreApp, cleanReinstall: Boolean = false) {
+        if (_uiState.value.downloadState is DownloadState.Downloading ||
+            _uiState.value.installFlow !is InstallFlowState.Idle
+        ) {
+            _uiState.update { it.copy(snackbarMessage = "Another installation is in progress.") }
             return
         }
         if (app.apkAssets.size > 1) {
-            _uiState.update { it.copy(apkPickerApp = app) }
+            _uiState.update {
+                it.copy(
+                    apkPickerApp = app,
+                    apkPickerCleanReinstall = cleanReinstall
+                )
+            }
         } else {
-            startDownloadAndInstall(app, app.primaryAsset)
+            startDownloadAndInstall(app, app.primaryAsset, cleanReinstall = cleanReinstall)
         }
     }
 
-    fun dismissApkPicker() {
-        _uiState.update { it.copy(apkPickerApp = null) }
+    fun requestCleanReinstall(app: StoreApp) {
+        requestInstallOrUpdate(app, cleanReinstall = true)
     }
 
-    fun startDownloadAndInstall(app: StoreApp, asset: StoredApkAsset) {
-        _uiState.update { it.copy(apkPickerApp = null) }
+    fun dismissApkPicker() {
+        _uiState.update { it.copy(apkPickerApp = null, apkPickerCleanReinstall = false) }
+    }
+
+    fun startDownloadAndInstall(
+        app: StoreApp,
+        asset: StoredApkAsset,
+        cleanReinstall: Boolean = _uiState.value.apkPickerCleanReinstall
+    ) {
+        _uiState.update { it.copy(apkPickerApp = null, apkPickerCleanReinstall = false) }
         activeDownloadJob?.cancel()
         activeDownloadJob = viewModelScope.launch {
-            val pat = container.preferences.getSettings().githubPat.ifBlank { null }
+            val currentSettings = container.preferences.getSettings()
+            val pat = currentSettings.githubPat.ifBlank { null }
             _uiState.update {
                 it.copy(
                     downloadState = DownloadState.Downloading(
@@ -311,23 +358,39 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                         packageInspector.parseApkArchive(result.file)
                     }
                     if (archiveInfo != null) {
-                        repository.recordDownloadedApkMapping(
+                        repository.linkDownloadedPackage(
                             repoFullName = app.repoFullName,
-                            releaseTag = app.latestTag,
-                            archiveInfo = archiveInfo
+                            packageName = archiveInfo.packageName
                         )
                     }
 
-                    if (!packageInspector.canRequestPackageInstalls()) {
-                        _uiState.update {
-                            it.copy(
-                                showUnknownSourcesDialog = true,
-                                pendingInstallApkPath = result.file.absolutePath
-                            )
-                        }
-                    } else {
-                        launchInstaller(result.file)
-                    }
+                    val targetPackage = archiveInfo?.packageName ?: app.mappedPackageName
+                    val selfPackage = getApplication<Application>().packageName
+                    val isSelfUpdate = targetPackage == selfPackage
+                    val targetInstalled = targetPackage?.let {
+                        packageInspector.getInstalledPackageInfo(it) != null
+                    } ?: false
+
+                    val job = InstallJob(
+                        repoFullName = app.repoFullName,
+                        repoName = app.repoName,
+                        releaseTag = app.latestTag,
+                        apkPath = result.file.absolutePath,
+                        packageName = targetPackage,
+                        versionCode = archiveInfo?.versionCode,
+                        versionName = archiveInfo?.versionName,
+                        isSelfUpdate = isSelfUpdate
+                    )
+
+                    val latestSettings = container.preferences.getSettings()
+                    dispatch(
+                        InstallFlowEvent.DownloadCompleted(
+                            job = job,
+                            targetInstalled = targetInstalled,
+                            cleanReinstall = cleanReinstall || latestSettings.cleanReinstallOnUpdate,
+                            skipConfirm = latestSettings.skipCleanReinstallConfirm
+                        )
+                    )
                 }
 
                 is DownloadResult.Cancelled -> {
@@ -353,23 +416,189 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun dismissUnknownSourcesDialog() {
-        _uiState.update {
-            it.copy(showUnknownSourcesDialog = false, pendingInstallApkPath = null)
+    fun confirmUninstall(skipFuture: Boolean) {
+        viewModelScope.launch {
+            if (skipFuture) {
+                repository.setSkipCleanReinstallConfirm(true)
+            }
+            dispatch(InstallFlowEvent.UserConfirmedUninstall)
         }
+    }
+
+    fun cancelInstallFlow() {
+        pendingInstallJob = null
+        _uiState.update { it.copy(showUnknownSourcesDialog = false) }
+        dispatch(InstallFlowEvent.UserCancelled)
+    }
+
+    fun exportSelfUpdateToDownloads() {
+        val state = _uiState.value.installFlow as? InstallFlowState.SelfUpdateConflict ?: return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val job = state.job
+        val displayName = sanitizeExportFileName(job.releaseTag)
+        viewModelScope.launch {
+            val exportResult = withContext(Dispatchers.IO) {
+                PublicDownloadsExporter.exportToDownloads(
+                    context = getApplication(),
+                    source = File(job.apkPath),
+                    displayName = displayName
+                )
+            }
+            exportResult.onSuccess { location ->
+                showSelfUpdateExportedDialog(location)
+                dispatch(InstallFlowEvent.SelfUpdateExported)
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(snackbarMessage = "Failed to copy APK: ${err.localizedMessage ?: "Unknown error"}")
+                }
+            }
+        }
+    }
+
+    fun exportSelfUpdateToUri(uri: Uri) {
+        val state = _uiState.value.installFlow as? InstallFlowState.SelfUpdateConflict ?: return
+        val job = state.job
+        viewModelScope.launch {
+            val exportResult = withContext(Dispatchers.IO) {
+                PublicDownloadsExporter.exportToUri(
+                    context = getApplication(),
+                    source = File(job.apkPath),
+                    uri = uri
+                )
+            }
+            exportResult.onSuccess {
+                showSelfUpdateExportedDialog("selected location")
+                dispatch(InstallFlowEvent.SelfUpdateExported)
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(snackbarMessage = "Failed to save APK: ${err.localizedMessage ?: "Unknown error"}")
+                }
+            }
+        }
+    }
+
+    fun dismissInfoDialog() {
+        _uiState.update { it.copy(infoDialogMessage = null) }
+    }
+
+    fun dismissUnknownSourcesDialog() {
+        pendingInstallJob = null
+        _uiState.update { it.copy(showUnknownSourcesDialog = false) }
+        dispatch(InstallFlowEvent.UserCancelled)
     }
 
     fun openUnknownSourcesSettings() {
         val intent = ApkInstaller.buildUnknownSourcesSettingsIntent(getApplication())
         runCatching { getApplication<Application>().startActivity(intent) }
             .onFailure {
+                pendingInstallJob = null
                 _uiState.update {
                     it.copy(
                         showUnknownSourcesDialog = false,
                         snackbarMessage = "Could not open Unknown App Sources settings."
                     )
                 }
+                dispatch(InstallFlowEvent.UserCancelled)
             }
+    }
+
+    private fun showSelfUpdateExportedDialog(location: String) {
+        _uiState.update {
+            it.copy(
+                infoDialogMessage = "Saved to $location. To update Kozo Store manually:\n" +
+                    "1) Uninstall Kozo Store (saved username/token and mappings will be lost).\n" +
+                    "2) Open Files → Downloads and tap the APK to install."
+            )
+        }
+    }
+
+    private fun dispatch(event: InstallFlowEvent) {
+        val transition = InstallFlowMachine.reduce(_uiState.value.installFlow, event)
+        _uiState.update { it.copy(installFlow = transition.state) }
+
+        transition.effects.forEach { effect ->
+            when (effect) {
+                is InstallEffect.StartInstall -> executeStartInstall(effect.job)
+                is InstallEffect.StartUninstall -> executeStartUninstall(effect.job)
+                is InstallEffect.DeleteApk -> runCatching { File(effect.path).delete() }
+                is InstallEffect.RecordInstalledMapping -> {
+                    val job = effect.job
+                    val pkg = job.packageName
+                    val code = job.versionCode
+                    if (!pkg.isNullOrBlank() && code != null) {
+                        viewModelScope.launch {
+                            repository.recordDownloadedApkMapping(
+                                repoFullName = job.repoFullName,
+                                releaseTag = job.releaseTag,
+                                archiveInfo = ApkArchiveInfo(
+                                    packageName = pkg,
+                                    versionCode = code,
+                                    versionName = job.versionName
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val finalState = transition.state
+        if (finalState is InstallFlowState.Completed) {
+            _uiState.update { it.copy(snackbarMessage = finalState.message) }
+            dispatch(InstallFlowEvent.Acknowledge)
+        }
+    }
+
+    private fun executeStartInstall(job: InstallJob) {
+        if (!packageInspector.canRequestPackageInstalls()) {
+            pendingInstallJob = job
+            _uiState.update { it.copy(showUnknownSourcesDialog = true) }
+            return
+        }
+        val apkFile = File(job.apkPath)
+        if (!apkFile.exists()) {
+            dispatch(InstallFlowEvent.InstallResult(InstallerStatus.FAILURE, "Cached APK file is missing."))
+            return
+        }
+        val opId = opIdCounter.getAndIncrement()
+        activeOpId = opId
+        viewModelScope.launch {
+            val result = sessionInstaller.install(
+                apkFile = apkFile,
+                packageName = job.packageName,
+                opId = opId
+            )
+            result.onFailure { err ->
+                if (activeOpId == opId) {
+                    dispatch(
+                        InstallFlowEvent.InstallResult(
+                            status = InstallerStatus.FAILURE,
+                            message = err.localizedMessage ?: "Unable to start install session."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun executeStartUninstall(job: InstallJob) {
+        val pkg = job.packageName
+        if (pkg.isNullOrBlank() || job.isSelfUpdate) {
+            dispatch(InstallFlowEvent.UninstallResult(InstallerStatus.FAILURE, "Uninstall not permitted."))
+            return
+        }
+        val opId = opIdCounter.getAndIncrement()
+        activeOpId = opId
+        sessionInstaller.uninstall(pkg, opId).onFailure { err ->
+            if (activeOpId == opId) {
+                dispatch(
+                    InstallFlowEvent.UninstallResult(
+                        status = InstallerStatus.FAILURE,
+                        message = err.localizedMessage ?: "Unable to start uninstall."
+                    )
+                )
+            }
+        }
     }
 
     fun launchInstalledApp(app: StoreApp) {
@@ -519,6 +748,34 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setCleanReinstallOnUpdate(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setCleanReinstallOnUpdate(enabled)
+            _uiState.update {
+                it.copy(
+                    settingsMessage = if (enabled) {
+                        "Clean reinstall enabled: installed apps (except Kozo Store) will be uninstalled before updating."
+                    } else {
+                        "Clean reinstall disabled: updates will install in-place with conflict recovery."
+                    },
+                    settingsError = null
+                )
+            }
+        }
+    }
+
+    fun resetSkipCleanReinstallConfirm() {
+        viewModelScope.launch {
+            repository.setSkipCleanReinstallConfirm(false)
+            _uiState.update {
+                it.copy(
+                    settingsMessage = "Clean reinstall data-loss confirmation re-enabled.",
+                    settingsError = null
+                )
+            }
+        }
+    }
+
     fun clearSnackbar() {
         _uiState.update { it.copy(snackbarMessage = null) }
     }
@@ -527,15 +784,12 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(settingsMessage = null, settingsError = null) }
     }
 
-    private fun launchInstaller(apkFile: File) {
-        ApkInstaller.launchSystemInstaller(getApplication(), apkFile).onFailure { err ->
-            _uiState.update {
-                it.copy(snackbarMessage = "Failed to launch installer: ${err.localizedMessage}")
-            }
-        }
-    }
-
     companion object {
+        fun sanitizeExportFileName(releaseTag: String): String {
+            val safeTag = releaseTag.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "latest" }
+            return "kozo-store-$safeTag.apk"
+        }
+
         fun formatResetTime(epochSeconds: Long?): String {
             if (epochSeconds == null || epochSeconds <= 0L) return "soon"
             return runCatching {

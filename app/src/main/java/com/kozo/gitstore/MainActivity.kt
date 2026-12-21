@@ -124,8 +124,9 @@ private fun KozoStoreRoot(
                 onFilterChange = viewModel::setFilter,
                 onOpenDetail = viewModel::openAppDetail,
                 onDismissDetail = viewModel::dismissAppDetail,
-                onInstallOrUpdate = viewModel::requestInstallOrUpdate,
-                onPickApkAsset = viewModel::startDownloadAndInstall,
+                onInstallOrUpdate = { app -> viewModel.requestInstallOrUpdate(app) },
+                onCleanReinstall = viewModel::requestCleanReinstall,
+                onPickApkAsset = { app, asset -> viewModel.startDownloadAndInstall(app, asset) },
                 onDismissApkPicker = viewModel::dismissApkPicker,
                 onCancelDownload = viewModel::cancelDownload,
                 onLaunchApp = viewModel::launchInstalledApp,
@@ -135,6 +136,11 @@ private fun KozoStoreRoot(
                 onUnlinkPackage = viewModel::unlinkInstalledPackage,
                 onOpenUnknownSourcesSettings = viewModel::openUnknownSourcesSettings,
                 onDismissUnknownSourcesDialog = viewModel::dismissUnknownSourcesDialog,
+                onConfirmUninstall = viewModel::confirmUninstall,
+                onCancelInstallFlow = viewModel::cancelInstallFlow,
+                onExportSelfUpdateToDownloads = viewModel::exportSelfUpdateToDownloads,
+                onExportSelfUpdateToUri = viewModel::exportSelfUpdateToUri,
+                onDismissInfoDialog = viewModel::dismissInfoDialog,
                 onSnackbarShown = viewModel::clearSnackbar
             )
         }
@@ -148,6 +154,8 @@ private fun KozoStoreRoot(
                 onSaveUsername = viewModel::updateUsernameFromSettings,
                 onSavePat = viewModel::savePatFromSettings,
                 onToggleBackgroundCheck = viewModel::updateBackgroundSchedule,
+                onToggleCleanReinstall = viewModel::setCleanReinstallOnUpdate,
+                onResetSkipConfirm = viewModel::resetSkipCleanReinstallConfirm,
                 onRequestNotificationPermission = {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)

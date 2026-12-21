@@ -1,9 +1,15 @@
 package com.kozo.gitstore.ui.screens
 
+import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -38,6 +44,7 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -68,17 +75,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.kozo.gitstore.data.local.model.StoredApkAsset
 import com.kozo.gitstore.domain.ApkAssetSelector
 import com.kozo.gitstore.domain.DownloadState
+import com.kozo.gitstore.domain.InstallFlowState
 import com.kozo.gitstore.domain.InstallStatus
 import com.kozo.gitstore.domain.InstalledPackageInfo
 import com.kozo.gitstore.domain.StoreApp
+import com.kozo.gitstore.domain.UninstallReason
 import com.kozo.gitstore.ui.AppFilter
 import com.kozo.gitstore.ui.StoreUiState
+import com.kozo.gitstore.ui.StoreViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -93,6 +104,7 @@ fun StoreScreen(
     onOpenDetail: (StoreApp) -> Unit,
     onDismissDetail: () -> Unit,
     onInstallOrUpdate: (StoreApp) -> Unit,
+    onCleanReinstall: (StoreApp) -> Unit,
     onPickApkAsset: (StoreApp, StoredApkAsset) -> Unit,
     onDismissApkPicker: () -> Unit,
     onCancelDownload: () -> Unit,
@@ -103,9 +115,26 @@ fun StoreScreen(
     onUnlinkPackage: (StoreApp) -> Unit,
     onOpenUnknownSourcesSettings: () -> Unit,
     onDismissUnknownSourcesDialog: () -> Unit,
+    onConfirmUninstall: (skipFuture: Boolean) -> Unit,
+    onCancelInstallFlow: () -> Unit,
+    onExportSelfUpdateToDownloads: () -> Unit,
+    onExportSelfUpdateToUri: (Uri) -> Unit,
+    onDismissInfoDialog: () -> Unit,
     onSnackbarShown: () -> Unit
 ) {
+    val context = LocalContext.current
+    val selfPackage = context.packageName
+    val isBusy = uiState.downloadState is DownloadState.Downloading ||
+        uiState.installFlow !is InstallFlowState.Idle
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val saveSelfUpdateLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/vnd.android.package-archive")
+    ) { uri ->
+        if (uri != null) {
+            onExportSelfUpdateToUri(uri)
+        }
+    }
 
     LaunchedEffect(uiState.snackbarMessage) {
         val msg = uiState.snackbarMessage
@@ -174,6 +203,20 @@ fun StoreScreen(
                 .padding(innerPadding)
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
+                when (val flow = uiState.installFlow) {
+                    is InstallFlowState.Uninstalling -> InstallProgressBanner(
+                        title = "Uninstalling ${flow.job.packageName ?: flow.job.repoName}…",
+                        subtitle = "Confirm uninstall in the system dialog to continue installing ${flow.job.releaseTag}."
+                    )
+
+                    is InstallFlowState.Installing -> InstallProgressBanner(
+                        title = "Installing ${flow.job.repoName} ${flow.job.releaseTag}…",
+                        subtitle = "Confirm installation in the system prompt if shown."
+                    )
+
+                    else -> Unit
+                }
+
                 if (!uiState.syncError.isNullOrBlank()) {
                     ErrorOrRateLimitBanner(
                         message = uiState.syncError,
@@ -264,10 +307,12 @@ fun StoreScreen(
                                     ?.takeIf { it.repoFullName == app.repoFullName }
                                 AppCard(
                                     app = app,
+                                    isSelfApp = app.mappedPackageName == selfPackage,
                                     activeDownload = activeDownload,
-                                    anyDownloadActive = uiState.downloadState is DownloadState.Downloading,
+                                    actionsDisabled = isBusy,
                                     onCardClick = { onOpenDetail(app) },
                                     onInstallOrUpdate = { onInstallOrUpdate(app) },
+                                    onCleanReinstall = { onCleanReinstall(app) },
                                     onCancelDownload = onCancelDownload,
                                     onLaunchApp = { onLaunchApp(app) },
                                     onOpenLinkPackage = { onOpenLinkPackage(app) }
@@ -285,11 +330,16 @@ fun StoreScreen(
         val latestSnapshot = apps.firstOrNull { it.repoFullName == detailApp.repoFullName } ?: detailApp
         AppDetailSheet(
             app = latestSnapshot,
-            anyDownloadActive = uiState.downloadState is DownloadState.Downloading,
+            isSelfApp = latestSnapshot.mappedPackageName == selfPackage,
+            actionsDisabled = isBusy,
             onDismiss = onDismissDetail,
             onInstallOrUpdate = {
                 onDismissDetail()
                 onInstallOrUpdate(latestSnapshot)
+            },
+            onCleanReinstall = {
+                onDismissDetail()
+                onCleanReinstall(latestSnapshot)
             },
             onSelectAsset = { asset ->
                 onDismissDetail()
@@ -344,6 +394,163 @@ fun StoreScreen(
                 }
             }
         )
+    }
+
+    // Clean Reinstall / Conflict Recovery Confirmation Dialog
+    val flowState = uiState.installFlow
+    if (flowState is InstallFlowState.AwaitingUninstallConfirm) {
+        val isConflict = flowState.reason == UninstallReason.CONFLICT
+        var skipFuture by remember(flowState.job.repoFullName, flowState.reason) {
+            mutableStateOf(false)
+        }
+        AlertDialog(
+            onDismissRequest = onCancelInstallFlow,
+            icon = { Icon(Icons.Outlined.WarningAmber, contentDescription = null) },
+            title = {
+                Text(
+                    if (isConflict) "Signature conflict" else "Clean reinstall ${flowState.job.repoName}?"
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val pkgLabel = flowState.job.packageName ?: flowState.job.repoName
+                    if (isConflict) {
+                        Text(
+                            "The installed copy of $pkgLabel appears to be signed with a different key or has a newer version code. " +
+                                "Uninstalling it will wipe all local app data, then Kozo Store will automatically install ${flowState.job.releaseTag}."
+                        )
+                        if (!flowState.detail.isNullOrBlank()) {
+                            Text(
+                                text = "Details: ${flowState.detail}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        Text(
+                            "Uninstalling $pkgLabel will wipe all local app data. " +
+                                "Once removed, Kozo Store will automatically install ${flowState.job.releaseTag}."
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { skipFuture = !skipFuture }
+                        ) {
+                            Checkbox(
+                                checked = skipFuture,
+                                onCheckedChange = { skipFuture = it }
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Don't ask again for clean reinstalls",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { onConfirmUninstall(if (isConflict) false else skipFuture) }) {
+                    Text("Uninstall & Install")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onCancelInstallFlow) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    // Self-Update Conflict Fallback Dialog
+    if (flowState is InstallFlowState.SelfUpdateConflict) {
+        AlertDialog(
+            onDismissRequest = onCancelInstallFlow,
+            icon = { Icon(Icons.Outlined.WarningAmber, contentDescription = null) },
+            title = { Text("Self-update conflict") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Kozo Store cannot uninstall itself to resolve a signing conflict or downgrade. " +
+                            "Copy the downloaded APK to your Downloads folder to uninstall and install manually."
+                    )
+                    if (!flowState.detail.isNullOrBlank()) {
+                        Text(
+                            text = "Details: ${flowState.detail}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            onExportSelfUpdateToDownloads()
+                        } else {
+                            saveSelfUpdateLauncher.launch(
+                                StoreViewModel.sanitizeExportFileName(flowState.job.releaseTag)
+                            )
+                        }
+                    }
+                ) {
+                    Text("Copy APK to Downloads")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onCancelInstallFlow) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    // Informational Dialog (e.g., manual self-update steps after export)
+    uiState.infoDialogMessage?.let { message ->
+        AlertDialog(
+            onDismissRequest = onDismissInfoDialog,
+            title = { Text("Manual Update Instructions") },
+            text = { Text(message) },
+            confirmButton = {
+                Button(onClick = onDismissInfoDialog) {
+                    Text("OK")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun InstallProgressBanner(
+    title: String,
+    subtitle: String
+) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.primaryContainer
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onPrimaryContainer
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
     }
 }
 
@@ -410,13 +617,16 @@ private fun ErrorOrRateLimitBanner(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AppCard(
     app: StoreApp,
+    isSelfApp: Boolean,
     activeDownload: DownloadState.Downloading?,
-    anyDownloadActive: Boolean,
+    actionsDisabled: Boolean,
     onCardClick: () -> Unit,
     onInstallOrUpdate: () -> Unit,
+    onCleanReinstall: () -> Unit,
     onCancelDownload: () -> Unit,
     onLaunchApp: () -> Unit,
     onOpenLinkPackage: () -> Unit
@@ -516,12 +726,16 @@ private fun AppCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
                         when (app.installStatus) {
                             InstallStatus.NOT_INSTALLED -> {
                                 Button(
                                     onClick = onInstallOrUpdate,
-                                    enabled = !anyDownloadActive
+                                    enabled = !actionsDisabled
                                 ) {
                                     Icon(
                                         Icons.Outlined.Download,
@@ -536,7 +750,7 @@ private fun AppCard(
                             InstallStatus.UPDATE_AVAILABLE -> {
                                 Button(
                                     onClick = onInstallOrUpdate,
-                                    enabled = !anyDownloadActive
+                                    enabled = !actionsDisabled
                                 ) {
                                     Icon(
                                         Icons.Outlined.SystemUpdate,
@@ -545,6 +759,14 @@ private fun AppCard(
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Update")
+                                }
+                                if (!isSelfApp) {
+                                    OutlinedButton(
+                                        onClick = onCleanReinstall,
+                                        enabled = !actionsDisabled
+                                    ) {
+                                        Text("Clean Reinstall")
+                                    }
                                 }
                                 OutlinedButton(onClick = onLaunchApp) {
                                     Text("Open")
@@ -561,11 +783,20 @@ private fun AppCard(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Open")
                                 }
-                                OutlinedButton(
-                                    onClick = onInstallOrUpdate,
-                                    enabled = !anyDownloadActive
-                                ) {
-                                    Text("Reinstall")
+                                if (!isSelfApp) {
+                                    OutlinedButton(
+                                        onClick = onCleanReinstall,
+                                        enabled = !actionsDisabled
+                                    ) {
+                                        Text("Clean Reinstall")
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = onInstallOrUpdate,
+                                        enabled = !actionsDisabled
+                                    ) {
+                                        Text("Reinstall")
+                                    }
                                 }
                             }
                         }
@@ -723,13 +954,15 @@ private fun EmptyStoreState(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun AppDetailSheet(
     app: StoreApp,
-    anyDownloadActive: Boolean,
+    isSelfApp: Boolean,
+    actionsDisabled: Boolean,
     onDismiss: () -> Unit,
     onInstallOrUpdate: () -> Unit,
+    onCleanReinstall: () -> Unit,
     onSelectAsset: (StoredApkAsset) -> Unit,
     onLaunchApp: () -> Unit,
     onLinkPackage: () -> Unit,
@@ -774,10 +1007,13 @@ private fun AppDetailSheet(
             )
 
             Spacer(modifier = Modifier.height(14.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Button(
                     onClick = onInstallOrUpdate,
-                    enabled = !anyDownloadActive
+                    enabled = !actionsDisabled
                 ) {
                     Text(
                         when (app.installStatus) {
@@ -788,6 +1024,14 @@ private fun AppDetailSheet(
                     )
                 }
                 if (app.installStatus != InstallStatus.NOT_INSTALLED) {
+                    if (!isSelfApp) {
+                        OutlinedButton(
+                            onClick = onCleanReinstall,
+                            enabled = !actionsDisabled
+                        ) {
+                            Text("Clean Reinstall")
+                        }
+                    }
                     FilledTonalButton(onClick = onLaunchApp) { Text("Open") }
                 }
             }
@@ -864,7 +1108,7 @@ private fun AppDetailSheet(
                     trailingContent = {
                         TextButton(
                             onClick = { onSelectAsset(asset) },
-                            enabled = !anyDownloadActive
+                            enabled = !actionsDisabled
                         ) {
                             Text("Download")
                         }

@@ -21,7 +21,9 @@ data class UserSettings(
     val githubPat: String = "",
     val backgroundCheckEnabled: Boolean = true,
     val backgroundCheckIntervalHours: Long = DEFAULT_CHECK_INTERVAL_HOURS,
-    val lastSyncEpochMs: Long = 0L
+    val lastSyncEpochMs: Long = 0L,
+    val cleanReinstallOnUpdate: Boolean = false,
+    val skipCleanReinstallConfirm: Boolean = false
 ) {
     val isConfigured: Boolean get() = githubUsername.isNotBlank()
     val hasPat: Boolean get() = githubPat.isNotBlank()
@@ -43,6 +45,8 @@ class AppPreferences(
         val BACKGROUND_CHECK_ENABLED = booleanPreferencesKey("background_check_enabled")
         val BACKGROUND_CHECK_INTERVAL_HOURS = longPreferencesKey("background_check_interval_hours")
         val LAST_SYNC_EPOCH_MS = longPreferencesKey("last_sync_epoch_ms")
+        val CLEAN_REINSTALL_ON_UPDATE = booleanPreferencesKey("clean_reinstall_on_update")
+        val SKIP_CLEAN_REINSTALL_CONFIRM = booleanPreferencesKey("skip_clean_reinstall_confirm")
     }
 
     val settingsFlow: Flow<UserSettings> = context.settingsDataStore.data.map { prefs ->
@@ -53,7 +57,9 @@ class AppPreferences(
             backgroundCheckEnabled = prefs[Keys.BACKGROUND_CHECK_ENABLED] ?: true,
             backgroundCheckIntervalHours = prefs[Keys.BACKGROUND_CHECK_INTERVAL_HOURS]
                 ?: UserSettings.DEFAULT_CHECK_INTERVAL_HOURS,
-            lastSyncEpochMs = prefs[Keys.LAST_SYNC_EPOCH_MS] ?: 0L
+            lastSyncEpochMs = prefs[Keys.LAST_SYNC_EPOCH_MS] ?: 0L,
+            cleanReinstallOnUpdate = prefs[Keys.CLEAN_REINSTALL_ON_UPDATE] ?: false,
+            skipCleanReinstallConfirm = prefs[Keys.SKIP_CLEAN_REINSTALL_CONFIRM] ?: false
         )
     }
 
@@ -85,6 +91,18 @@ class AppPreferences(
     suspend fun setLastSyncEpochMs(epochMs: Long) {
         context.settingsDataStore.edit { prefs ->
             prefs[Keys.LAST_SYNC_EPOCH_MS] = epochMs
+        }
+    }
+
+    suspend fun setCleanReinstallOnUpdate(enabled: Boolean) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.CLEAN_REINSTALL_ON_UPDATE] = enabled
+        }
+    }
+
+    suspend fun setSkipCleanReinstallConfirm(skip: Boolean) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.SKIP_CLEAN_REINSTALL_CONFIRM] = skip
         }
     }
 }

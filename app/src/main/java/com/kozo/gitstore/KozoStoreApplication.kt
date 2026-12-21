@@ -10,6 +10,7 @@ import com.kozo.gitstore.data.remote.RoomHttpCacheStore
 import com.kozo.gitstore.system.AndroidPackageInspector
 import com.kozo.gitstore.system.ApkDownloader
 import com.kozo.gitstore.system.PackageInspector
+import com.kozo.gitstore.system.SessionPackageInstaller
 import com.kozo.gitstore.worker.UpdateNotificationHelper
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
@@ -42,6 +43,10 @@ class AppContainer(context: Context) {
         ApkDownloader(appContext, okHttpClient)
     }
 
+    val sessionInstaller: SessionPackageInstaller by lazy {
+        SessionPackageInstaller(appContext)
+    }
+
     val repository: StoreRepository by lazy {
         StoreRepository(
             preferences = preferences,
@@ -59,6 +64,7 @@ class KozoStoreApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        runCatching { container.apkDownloader.cleanupStaleApks() }
         UpdateNotificationHelper.ensureChannel(this)
     }
 }

@@ -67,6 +67,8 @@ fun SettingsScreen(
     onSaveUsername: (String) -> Unit,
     onSavePat: (String) -> Unit,
     onToggleBackgroundCheck: (enabled: Boolean, intervalHours: Long) -> Unit,
+    onToggleCleanReinstall: (Boolean) -> Unit,
+    onResetSkipConfirm: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onCheckNow: () -> Unit,
     onClearFeedback: () -> Unit
@@ -302,6 +304,62 @@ fun SettingsScreen(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Allow")
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Install Behavior Section
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Install Behavior",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Clean Reinstall on Update (Uninstall first — wipes app data)",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Text(
+                                text = "Useful for debug builds signed with different keys. Never applies to Kozo Store itself.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = settings.cleanReinstallOnUpdate,
+                            onCheckedChange = onToggleCleanReinstall
+                        )
+                    }
+
+                    if (settings.skipCleanReinstallConfirm) {
+                        HorizontalDivider()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Data-loss confirmation is currently skipped.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            OutlinedButton(onClick = onResetSkipConfirm) {
+                                Text("Re-enable")
                             }
                         }
                     }

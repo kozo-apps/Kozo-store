@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.0-beta.1)'
+        description: 'Release tag name (e.g. v0.1.0-beta.2)'
         required: false
-        default: 'v0.1.0-beta.1'
+        default: 'v0.1.0-beta.2'
       prerelease:
         description: 'Mark GitHub Release as prerelease'
         type: boolean
@@ -30,16 +30,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           java-version: '21'
           distribution: 'temurin'
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
 
       - name: Make gradlew executable
         run: chmod +x gradlew
@@ -57,16 +57,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           java-version: '21'
           distribution: 'temurin'
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
 
       - name: Make gradlew executable
         run: chmod +x gradlew
@@ -79,13 +79,18 @@ jobs:
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
+            ACTUAL=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -1 | sed -E 's/.*"(.*)".*/\1/')
+            if [[ "${TAG#v}" != "${ACTUAL}" ]]; then
+              echo "::error::Tag ${TAG} does not match app/build.gradle.kts versionName (${ACTUAL})"
+              exit 1
+            fi
             if [[ "${TAG}" == *-* ]]; then
               PRERELEASE="true"
             else
               PRERELEASE="false"
             fi
           else
-            TAG="${INPUT_TAG:-v0.1.0-beta.1}"
+            TAG="${INPUT_TAG:-v0.1.0-beta.2}"
             PRERELEASE="${INPUT_PRERELEASE:-true}"
           fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
@@ -121,7 +126,9 @@ jobs:
           - Per-endpoint HTTP `ETag` (`If-None-Match` / `304 Not Modified`) caching and clear rate-limit reset reporting
           - Installed version tracking via `PackageManager` + optional `meta.json` + manual package linking
           - Periodic `WorkManager` update checks with Android 13+ notification handling
-          - Streaming APK downloads with progress/cancel, multi-APK ABI picker, and `FileProvider` install flow
+          - Streaming APK downloads with progress/cancel, multi-APK ABI picker, and `PackageInstaller` session flow
+          - Clean uninstall-then-reinstall updates and automatic conflict recovery for mismatched debug signatures
+          - Self-update uninstall guard with export-to-Downloads fallback on signing conflicts
           EOF
             } > release-artifacts/release-body.md
           else
@@ -140,7 +147,9 @@ jobs:
           - Per-endpoint HTTP `ETag` (`If-None-Match` / `304 Not Modified`) caching and clear rate-limit reset reporting
           - Installed version tracking via `PackageManager` + optional `meta.json` + manual package linking
           - Periodic `WorkManager` update checks with Android 13+ notification handling
-          - Streaming APK downloads with progress/cancel, multi-APK ABI picker, and `FileProvider` install flow
+          - Streaming APK downloads with progress/cancel, multi-APK ABI picker, and `PackageInstaller` session flow
+          - Clean uninstall-then-reinstall updates and automatic conflict recovery for mismatched debug signatures
+          - Self-update uninstall guard with export-to-Downloads fallback on signing conflicts
           EOF
             } > release-artifacts/release-body.md
           fi
