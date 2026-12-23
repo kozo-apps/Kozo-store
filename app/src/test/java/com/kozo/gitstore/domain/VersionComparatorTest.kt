@@ -69,4 +69,30 @@ class VersionComparatorTest {
             )
         )
     }
+
+    @Test
+    fun `isUpdateAvailable detects self-update from meta json versionCode`() {
+        assertTrue(
+            VersionComparator.isUpdateAvailable(
+                latestTag = "v0.1.1-beta.1",
+                metaVersionCode = 3L,
+                metaVersionName = "0.1.1-beta.1",
+                deviceVersionCode = 2L,
+                deviceVersionName = "0.1.0-beta.2",
+                recordedInstalledTag = "v0.1.0-beta.2",
+                recordedVersionCode = 2L
+            )
+        )
+        assertFalse(
+            VersionComparator.isUpdateAvailable(
+                latestTag = "v0.1.1-beta.1",
+                metaVersionCode = 3L,
+                metaVersionName = "0.1.1-beta.1",
+                deviceVersionCode = 3L,
+                deviceVersionName = "0.1.1-beta.1",
+                recordedInstalledTag = "v0.1.1-beta.1",
+                recordedVersionCode = 3L
+            )
+        )
+    }
 }

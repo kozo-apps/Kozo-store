@@ -1,4 +1,5 @@
 import java.io.File
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
@@ -8,6 +9,30 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+val localProperties = Properties().apply {
+    val localPropsFile = rootProject.file("local.properties")
+    if (localPropsFile.isFile) {
+        localPropsFile.inputStream().use { load(it) }
+    }
+}
+
+fun resolveSigningProp(name: String): String? =
+    System.getenv(name)?.takeIf { it.isNotBlank() }
+        ?: localProperties.getProperty(name)?.takeIf { it.isNotBlank() }
+
+val releaseKeystorePath = resolveSigningProp("KEYSTORE_PATH")
+val releaseKeystorePassword = resolveSigningProp("KEYSTORE_PASSWORD")
+val releaseKeyAlias = resolveSigningProp("KEY_ALIAS")
+val releaseKeyPassword = resolveSigningProp("KEY_PASSWORD")
+val releaseKeystoreFile = releaseKeystorePath?.let { File(it) }
+val releaseSigningMissing = buildList {
+    if (releaseKeystorePath == null) add("KEYSTORE_PATH")
+    if (releaseKeystorePassword == null) add("KEYSTORE_PASSWORD")
+    if (releaseKeyAlias == null) add("KEY_ALIAS")
+    if (releaseKeyPassword == null) add("KEY_PASSWORD")
+}
+val releaseKeystoreExists = releaseKeystoreFile?.isFile == true
+
 android {
     namespace = "com.kozo.gitstore"
     compileSdk = 35
@@ -16,8 +41,8 @@ android {
         applicationId = "com.kozo.gitstore"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.0-beta.2"
+        versionCode = 3
+        versionName = "0.1.1-beta.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -26,22 +51,12 @@ android {
     }
 
     signingConfigs {
-        val keystorePath = System.getenv("KEYSTORE_PATH")
-        val keystorePassword = System.getenv("KEYSTORE_PASSWORD")
-        val keyAliasEnv = System.getenv("KEY_ALIAS")
-        val keyPasswordEnv = System.getenv("KEY_PASSWORD")
-
-        if (!keystorePath.isNullOrBlank() &&
-            !keystorePassword.isNullOrBlank() &&
-            !keyAliasEnv.isNullOrBlank() &&
-            !keyPasswordEnv.isNullOrBlank() &&
-            File(keystorePath).exists()
-        ) {
-            create("release") {
-                storeFile = File(keystorePath)
-                storePassword = keystorePassword
-                keyAlias = keyAliasEnv
-                keyPassword = keyPasswordEnv
+        create("release") {
+            if (releaseSigningMissing.isEmpty() && releaseKeystoreExists) {
+                storeFile = releaseKeystoreFile
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }
@@ -57,9 +72,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfigs.findByName("release")?.let { releaseSigning ->
-                signingConfig = releaseSigning
-            }
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 
@@ -118,4 +131,39 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.okhttp.mockwebserver)
+}
+
+val verifyReleaseSigningConfig by tasks.registering {
+    group = "verification"
+    description = "Fails loudly if release signing credentials or keystore file are missing."
+    doLast {
+        if (releaseSigningMissing.isNotEmpty()) {
+            throw GradleException(
+                "Release signing configuration is incomplete. Missing: " +
+                    releaseSigningMissing.joinToString(", ") +
+                    ". Provide them via environment variables or untracked local.properties. " +
+                    "Debug signing fallback is prohibited for release builds."
+            )
+        }
+        if (!releaseKeystoreExists) {
+            throw GradleException(
+                "Release keystore file not found at KEYSTORE_PATH='$releaseKeystorePath'. " +
+                    "Debug signing fallback is prohibited for release builds."
+            )
+        }
+    }
+}
+
+val releaseSigningRequiredTasks = setOf(
+    "validateSigningRelease",
+    "packageRelease",
+    "assembleRelease",
+    "bundleRelease",
+    "signReleaseBundle"
+)
+
+tasks.configureEach {
+    if (name in releaseSigningRequiredTasks) {
+        dependsOn(verifyReleaseSigningConfig)
+    }
 }

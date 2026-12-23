@@ -158,6 +158,92 @@ class GitHubApiClientTest {
         assertTrue(result is ApiResult.NotFound)
     }
 
+    @Test
+    fun `all GitHub API requests send Authorization Bearer header when PAT is configured`() = runTest {
+        val pat = "ghp_test_token_123"
+        val page2Url = server.url("/users/kozo-apps/repos?per_page=100&page=2").toString()
+        val metaUrl = server.url("/kozo-apps/Kozo-store/releases/download/v0.1.1-beta.1/meta.json").toString()
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"login":"kozo-apps","public_repos":2}""")
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Link", "<$page2Url>; rel=\"next\"")
+                .setBody("""[{"id":1,"name":"Kozo-store","full_name":"kozo-apps/Kozo-store","owner":{"login":"kozo-apps"}}]""")
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""[{"id":2,"name":"Other","full_name":"kozo-apps/Other","owner":{"login":"kozo-apps"}}]""")
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("ETag", "\"rel-v1\"")
+                .setBody("""[{"id":10,"tag_name":"v0.1.1-beta.1","prerelease":true,"assets":[]}]""")
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(304)
+                .addHeader("ETag", "\"rel-v1\"")
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"packageName":"com.kozo.gitstore","versionCode":3,"versionName":"0.1.1-beta.1"}""")
+        )
+
+        assertTrue(client.validateUser("kozo-apps", pat) is ApiResult.Success)
+        assertTrue(client.fetchUserRepos("kozo-apps", pat) is ApiResult.Success)
+        assertTrue(client.fetchReleases("kozo-apps", "Kozo-store", pat) is ApiResult.Success)
+        val cachedReleases = client.fetchReleases("kozo-apps", "Kozo-store", pat)
+        assertTrue(cachedReleases is ApiResult.Success && cachedReleases.fromCache304)
+        val meta = client.fetchReleaseMeta(metaUrl, pat)
+        assertEquals("com.kozo.gitstore", meta?.packageName)
+
+        repeat(6) { idx ->
+            val req = server.takeRequest()
+            assertEquals("Request #$idx missing Bearer header", "Bearer $pat", req.getHeader("Authorization"))
+        }
+    }
+
+    @Test
+    fun `fetchReleaseMeta decodes CI-generated meta json and reuses ETag cache on 304`() = runTest {
+        val metaUrl = server.url("/releases/download/v0.1.1-beta.1/meta.json").toString()
+        val metaJson = """{"packageName":"com.kozo.gitstore","versionCode":3,"versionName":"0.1.1-beta.1"}"""
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("ETag", "\"meta-etag-1\"")
+                .setBody(metaJson)
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(304)
+                .addHeader("ETag", "\"meta-etag-1\"")
+        )
+
+        val first = client.fetchReleaseMeta(metaUrl, pat = null)
+        assertEquals("com.kozo.gitstore", first?.packageName)
+        assertEquals(3L, first?.versionCode)
+        assertEquals("0.1.1-beta.1", first?.versionName)
+
+        val second = client.fetchReleaseMeta(metaUrl, pat = null)
+        assertEquals("com.kozo.gitstore", second?.packageName)
+        assertEquals(3L, second?.versionCode)
+        assertEquals("0.1.1-beta.1", second?.versionName)
+
+        val req1 = server.takeRequest()
+        assertNull(req1.getHeader("If-None-Match"))
+        val req2 = server.takeRequest()
+        assertEquals("\"meta-etag-1\"", req2.getHeader("If-None-Match"))
+    }
+
     private class InMemoryHttpCacheStore : HttpCacheStore {
         private val map = mutableMapOf<String, CachedHttpResponse>()
         override suspend fun get(url: String): CachedHttpResponse? = map[url]

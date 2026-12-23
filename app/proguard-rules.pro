@@ -1,7 +1,7 @@
 # Kozo Store R8 / ProGuard Rules
 # Keep kotlinx.serialization runtime and generated serializers for GitHub REST API and meta.json DTOs.
 
--keepattributes *Annotation*, InnerClasses
+-keepattributes *Annotation*, InnerClasses, Signature, EnclosingMethod, SourceFile, LineNumberTable
 -dontnote kotlinx.serialization.AnnotationsKt
 
 # Keep explicitly declared serializer methods on @Serializable models
@@ -42,12 +42,31 @@
 }
 
 # Keep Room database & entities
--keep class * extends androidx.room.RoomDatabase
--keep @androidx.room.Entity class *
+-keep class * extends androidx.room.RoomDatabase { *; }
+-keep @androidx.room.Entity class * { *; }
 -dontwarn androidx.room.paging.**
 
 # Keep WorkManager CoroutineWorker subclasses instantiated by reflection
 -keep class com.kozo.gitstore.worker.** { *; }
+-keep class * extends androidx.work.CoroutineWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+
+# Keep PackageInstaller BroadcastReceiver and callback operation enum
+-keep class com.kozo.gitstore.system.InstallStatusReceiver { *; }
+-keep class * extends android.content.BroadcastReceiver {
+    public <init>();
+}
+-keep enum com.kozo.gitstore.system.InstallerOperation { *; }
+
+# Keep encrypted GitHub PAT storage and DataStore preference classes
+-keep class com.kozo.gitstore.data.local.prefs.SecureTokenCipher { *; }
+-keep class com.kozo.gitstore.data.local.prefs.AppPreferences { *; }
+-keep class com.kozo.gitstore.data.local.prefs.AppPreferences$Keys { *; }
+-keep class com.kozo.gitstore.data.local.prefs.UserSettings { *; }
+-keepclassmembers class * extends androidx.datastore.preferences.protobuf.GeneratedMessageLite {
+    <fields>;
+}
 
 # OkHttp optional platform warnings
 -dontwarn okhttp3.**

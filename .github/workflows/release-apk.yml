@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.0-beta.2)'
+        description: 'Release tag name (e.g. v0.1.1-beta.1)'
         required: false
-        default: 'v0.1.0-beta.2'
+        default: 'v0.1.1-beta.1'
       prerelease:
         description: 'Mark GitHub Release as prerelease'
         type: boolean
@@ -45,17 +45,35 @@ jobs:
         run: chmod +x gradlew
 
       - name: Run unit tests and debug build
-        run: ./gradlew test assembleDebug
+        run: ./gradlew testDebugUnitTest assembleDebug
 
-      - name: Verify R8 minified release build
-        run: ./gradlew assembleRelease
+      - name: Verify R8 minified release compilation and lint
+        run: ./gradlew minifyReleaseWithR8 lintVitalRelease
 
   release:
-    name: Build & Publish GitHub Release APK
+    name: Build, Verify & Publish Signed Release APK
     needs: verify
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
+      - name: Validate release signing secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          MISSING=()
+          [[ -z "${KEYSTORE_BASE64}" ]] && MISSING+=("KEYSTORE_BASE64")
+          [[ -z "${KEYSTORE_PASSWORD}" ]] && MISSING+=("KEYSTORE_PASSWORD")
+          [[ -z "${KEY_ALIAS}" ]] && MISSING+=("KEY_ALIAS")
+          [[ -z "${KEY_PASSWORD}" ]] && MISSING+=("KEY_PASSWORD")
+          if (( ${#MISSING[@]} > 0 )); then
+            echo "::error::Missing required release signing secrets: ${MISSING[*]}. Release builds never fall back to debug signing."
+            exit 1
+          fi
+          echo "All four required release signing secrets are configured."
+
       - name: Checkout repository
         uses: actions/checkout@v5
 
@@ -77,83 +95,142 @@ jobs:
           INPUT_TAG: ${{ github.event.inputs.tag }}
           INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
         run: |
+          ACTUAL=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -1 | sed -E 's/.*"(.*)".*/\1/')
+          if [[ -z "${ACTUAL}" ]]; then
+            echo "::error::Unable to read versionName from app/build.gradle.kts"
+            exit 1
+          fi
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
-            ACTUAL=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -1 | sed -E 's/.*"(.*)".*/\1/')
-            if [[ "${TAG#v}" != "${ACTUAL}" ]]; then
-              echo "::error::Tag ${TAG} does not match app/build.gradle.kts versionName (${ACTUAL})"
-              exit 1
-            fi
             if [[ "${TAG}" == *-* ]]; then
               PRERELEASE="true"
             else
               PRERELEASE="false"
             fi
           else
-            TAG="${INPUT_TAG:-v0.1.0-beta.2}"
+            TAG="${INPUT_TAG:-v${ACTUAL}}"
             PRERELEASE="${INPUT_PRERELEASE:-true}"
           fi
+          if [[ "${TAG#v}" != "${ACTUAL}" ]]; then
+            echo "::error::Tag ${TAG} does not match app/build.gradle.kts versionName (${ACTUAL})"
+            exit 1
+          fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version_name=${ACTUAL}" >> "${GITHUB_OUTPUT}"
           echo "prerelease=${PRERELEASE}" >> "${GITHUB_OUTPUT}"
 
-      - name: Build signed release APK or fallback installable debug APK
-        id: build_apk
+      - name: Decode release keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          KEYSTORE_FILE="${RUNNER_TEMP}/release.jks"
+          printf '%s' "${KEYSTORE_BASE64}" | tr -d '\r\n\t ' | base64 --decode > "${KEYSTORE_FILE}"
+          chmod 600 "${KEYSTORE_FILE}"
+          if [[ ! -s "${KEYSTORE_FILE}" ]]; then
+            echo "::error::Decoded release keystore is empty."
+            exit 1
+          fi
+
+      - name: Build signed release APK
+        id: build_apk
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release.jks
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           mkdir -p release-artifacts
-          if [[ -n "${KEYSTORE_BASE64}" && -n "${KEYSTORE_PASSWORD}" && -n "${KEY_ALIAS}" && -n "${KEY_PASSWORD}" ]]; then
-            echo "Release signing secrets detected. Building signed release APK..."
-            KEYSTORE_FILE="${RUNNER_TEMP}/release.keystore"
-            echo "${KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
-            export KEYSTORE_PATH="${KEYSTORE_FILE}"
-            ./gradlew assembleRelease
-            APK_OUT="release-artifacts/kozo-store-${RELEASE_TAG}-release.apk"
-            cp app/build/outputs/apk/release/app-release.apk "${APK_OUT}"
-            rm -f "${KEYSTORE_FILE}"
-
-            {
-              printf '## Kozo Store %s\n\n' "${RELEASE_TAG}"
-              printf 'Signed release APK built with R8 minification enabled from commit `%s`.\n\n' "${GITHUB_SHA}"
-              cat <<'EOF'
-          ### Highlights
-          - Personal GitHub APK store with onboarding username validation and persistent DataStore configuration
-          - Filters repositories to display only repos with `.apk` release assets
-          - Per-endpoint HTTP `ETag` (`If-None-Match` / `304 Not Modified`) caching and clear rate-limit reset reporting
-          - Installed version tracking via `PackageManager` + optional `meta.json` + manual package linking
-          - Periodic `WorkManager` update checks with Android 13+ notification handling
-          - Streaming APK downloads with progress/cancel, multi-APK ABI picker, and `PackageInstaller` session flow
-          - Clean uninstall-then-reinstall updates and automatic conflict recovery for mismatched debug signatures
-          - Self-update uninstall guard with export-to-Downloads fallback on signing conflicts
-          EOF
-            } > release-artifacts/release-body.md
-          else
-            echo "Release signing secrets not configured. Building installable debug APK..."
-            ./gradlew assembleDebug
-            APK_OUT="release-artifacts/kozo-store-${RELEASE_TAG}-debug.apk"
-            cp app/build/outputs/apk/debug/app-debug.apk "${APK_OUT}"
-
-            {
-              printf '## Kozo Store %s\n\n' "${RELEASE_TAG}"
-              printf '> **Note on APK Signing:** Repository signing secrets (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`) are not yet configured, so this release attaches an **installable debug APK** built from commit `%s`. Configure those four GitHub Actions secrets before publishing signed production releases.\n\n' "${GITHUB_SHA}"
-              cat <<'EOF'
-          ### Highlights
-          - Personal GitHub APK store with onboarding username validation and persistent DataStore configuration
-          - Filters repositories to display only repos with `.apk` release assets
-          - Per-endpoint HTTP `ETag` (`If-None-Match` / `304 Not Modified`) caching and clear rate-limit reset reporting
-          - Installed version tracking via `PackageManager` + optional `meta.json` + manual package linking
-          - Periodic `WorkManager` update checks with Android 13+ notification handling
-          - Streaming APK downloads with progress/cancel, multi-APK ABI picker, and `PackageInstaller` session flow
-          - Clean uninstall-then-reinstall updates and automatic conflict recovery for mismatched debug signatures
-          - Self-update uninstall guard with export-to-Downloads fallback on signing conflicts
-          EOF
-            } > release-artifacts/release-body.md
+          ./gradlew assembleRelease
+          RAW_APK="app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "${RAW_APK}" ]]; then
+            echo "::error::Expected signed release APK not found at ${RAW_APK}."
+            exit 1
           fi
+          APK_OUT="release-artifacts/kozo-store-${RELEASE_TAG}-release.apk"
+          cp "${RAW_APK}" "${APK_OUT}"
           echo "apk_path=${APK_OUT}" >> "${GITHUB_OUTPUT}"
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.jks"
+
+      - name: Verify release APK signature and generate meta.json
+        env:
+          APK_PATH: ${{ steps.build_apk.outputs.apk_path }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BT_DIR=$(ls -d "${SDK_ROOT}/build-tools"/* | sort -V | tail -n 1)
+          if [[ -z "${BT_DIR}" || ! -x "${BT_DIR}/apksigner" || ! -x "${BT_DIR}/aapt2" ]]; then
+            echo "::error::Android SDK build-tools (apksigner/aapt2) not found under ${SDK_ROOT}/build-tools."
+            exit 1
+          fi
+
+          VERIFY_OUTPUT=$("${BT_DIR}/apksigner" verify --verbose --print-certs "${APK_PATH}")
+          echo "${VERIFY_OUTPUT}" | grep -E '^(Verifies|Verified using|Number of signers|Signer #[0-9]+ (key algorithm|key size|certificate SHA-256 digest))'
+          if ! echo "${VERIFY_OUTPUT}" | grep -qx 'Verifies'; then
+            echo "::error::apksigner did not report 'Verifies' for ${APK_PATH}."
+            exit 1
+          fi
+          if echo "${VERIFY_OUTPUT}" | grep -q 'CN=Android Debug'; then
+            echo "::error::Refusing to publish APK signed with an Android Debug certificate."
+            exit 1
+          fi
+
+          BADGING=$("${BT_DIR}/aapt2" dump badging "${APK_PATH}")
+          BADGING="${BADGING}" RELEASE_TAG="${RELEASE_TAG}" python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          badging = os.environ["BADGING"]
+          expected_version = os.environ["RELEASE_TAG"].lstrip("v")
+          m = re.search(r"package:\s+name='([^']+)'\s+versionCode='(\d+)'\s+versionName='([^']+)'", badging)
+          if not m:
+              print("::error::Failed to parse package metadata from aapt2 dump badging.", file=sys.stderr)
+              sys.exit(1)
+
+          package_name, version_code_str, version_name = m.group(1), m.group(2), m.group(3)
+          version_code = int(version_code_str)
+          if package_name != "com.kozo.gitstore":
+              print(f"::error::Unexpected packageName '{package_name}' (expected com.kozo.gitstore).", file=sys.stderr)
+              sys.exit(1)
+          if version_code <= 0:
+              print(f"::error::Invalid versionCode '{version_code}'.", file=sys.stderr)
+              sys.exit(1)
+          if version_name != expected_version:
+              print(f"::error::APK versionName '{version_name}' does not match tag version '{expected_version}'.", file=sys.stderr)
+              sys.exit(1)
+
+          meta = {
+              "packageName": package_name,
+              "versionCode": version_code,
+              "versionName": version_name,
+          }
+          with open("release-artifacts/meta.json", "w", encoding="utf-8") as fh:
+              json.dump(meta, fh, indent=2)
+              fh.write("\n")
+          print("Generated release-artifacts/meta.json:", json.dumps(meta))
+          PY
+
+          APK_FILENAME=$(basename "${APK_PATH}")
+          APK_SHA256=$(sha256sum "${APK_PATH}" | awk '{print $1}')
+          {
+            printf '## Kozo Store %s\n\n' "${RELEASE_TAG}"
+            printf 'Signed release APK built with R8 minification and resource shrinking enabled from commit `%s`.\n\n' "${GITHUB_SHA}"
+            printf -- '- **APK:** `%s`\n' "${APK_FILENAME}"
+            printf -- '- **SHA-256:** `%s`\n' "${APK_SHA256}"
+            printf -- '- **Metadata:** `meta.json` (generated from built APK via `aapt2`)\n\n'
+            cat <<'EOF'
+          ### Highlights
+          - Strict release APK signing enforced via repository secrets (no debug-signing fallback)
+          - Hardened R8/ProGuard keep rules for GitHub REST API serialization, Room, WorkManager, `PackageInstaller` callbacks, and encrypted DataStore PAT storage
+          - CI-generated `meta.json` asset for accurate `versionCode`-based update and self-update detection
+          - Personal GitHub APK store with onboarding username validation, per-endpoint HTTP `ETag` (`304 Not Modified`) caching, and `PackageInstaller` session flow with clean reinstall and self-update guard
+          EOF
+          } > release-artifacts/release-body.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
@@ -162,4 +239,6 @@ jobs:
           name: Kozo Store ${{ steps.meta.outputs.tag }}
           body_path: release-artifacts/release-body.md
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
-          files: ${{ steps.build_apk.outputs.apk_path }}
+          files: |
+            ${{ steps.build_apk.outputs.apk_path }}
+            release-artifacts/meta.json

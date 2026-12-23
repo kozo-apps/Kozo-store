@@ -10,8 +10,15 @@ A personal GitHub APK store built with Kotlin and Jetpack Compose (Material 3).
 
 ## Building Locally
 ```bash
-./gradlew test assembleDebug
+# Unit tests and debug APK
+./gradlew testDebugUnitTest assembleDebug
+
+# R8 shrinking and release lint verification (no signing keystore required)
+./gradlew minifyReleaseWithR8 lintVitalRelease
+
+# Signed release APK (requires KEYSTORE_PATH, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD
+# in environment variables or untracked local.properties — no debug fallback)
 ./gradlew assembleRelease
 ```
 
-See [AGENTS.md](AGENTS.md) for application identity, `versionCode`, persistence migration, and R8 invariants.
+See [AGENTS.md](AGENTS.md) for application identity, `versionCode`, release signing, `meta.json`, persistence migration, and R8 invariants.

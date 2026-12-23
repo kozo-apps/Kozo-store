@@ -59,4 +59,34 @@ class ApkReleaseFilterTest {
         val apksOnly = ApkReleaseFilter.apkAssets(betaWithApk)
         assertEquals(listOf("app-beta.APK"), apksOnly.map { it.name })
     }
+
+    @Test
+    fun `signed release apk with meta json is recognized and selected`() {
+        val signedAsset = asset(10, "kozo-store-v0.1.1-beta.1-release.apk")
+        val metaAsset = asset(11, "meta.json")
+        val signedRelease = release(
+            id = 42,
+            tag = "v0.1.1-beta.1",
+            prerelease = true,
+            assets = listOf(metaAsset, signedAsset)
+        )
+
+        val pickedRelease = ApkReleaseFilter.latestApkRelease(listOf(signedRelease))
+        assertEquals(signedRelease, pickedRelease)
+
+        val apkAssets = ApkReleaseFilter.apkAssets(pickedRelease!!)
+        assertEquals(listOf("kozo-store-v0.1.1-beta.1-release.apk"), apkAssets.map { it.name })
+
+        val storedAssets = apkAssets.map {
+            com.kozo.gitstore.data.local.model.StoredApkAsset(
+                id = it.id,
+                name = it.name,
+                downloadUrl = it.browserDownloadUrl,
+                sizeBytes = it.size,
+                contentType = it.contentType
+            )
+        }
+        val preferred = ApkAssetSelector.selectPreferredAsset(storedAssets)
+        assertEquals("kozo-store-v0.1.1-beta.1-release.apk", preferred?.name)
+    }
 }
